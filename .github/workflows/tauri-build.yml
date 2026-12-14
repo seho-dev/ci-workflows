@@ -1,0 +1,376 @@
+name: Tauri Multi-Platform Build
+
+on:
+  workflow_call:
+    inputs:
+      platforms:
+        description: 'Target platforms (comma-separated: macos, windows, linux)'
+        type: string
+        required: false
+        default: 'macos,windows,linux'
+      macos-targets:
+        description: 'macOS Rust targets (comma-separated, e.g. aarch64-apple-darwin,x86_64-apple-darwin or universal-apple-darwin)'
+        type: string
+        required: false
+        default: 'aarch64-apple-darwin,x86_64-apple-darwin'
+      windows-targets:
+        description: 'Optional Windows Rust targets (empty uses runner default)'
+        type: string
+        required: false
+        default: ''
+      linux-targets:
+        description: 'Optional Linux Rust targets (empty uses runner default)'
+        type: string
+        required: false
+        default: ''
+
+      macos-runner:
+        description: 'Runner label or comma/JSON label list for macOS (e.g. "macos-latest" or "self-hosted,macOS,ARM64")'
+        type: string
+        required: false
+        default: 'macos-latest'
+      windows-runner:
+        description: 'Runner label or comma/JSON label list for Windows (e.g. "windows-latest" or "self-hosted,Windows,X64")'
+        type: string
+        required: false
+        default: 'windows-latest'
+      linux-runner:
+        description: 'Runner label or comma/JSON label list for Linux (e.g. "ubuntu-22.04" or "self-hosted,Linux,X64")'
+        type: string
+        required: false
+        default: 'ubuntu-22.04'
+      prepare-runner:
+        description: 'Runner for matrix-prepare job (single label or JSON array, e.g. "ubuntu-latest" or ["self-hosted","Linux"])'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+
+      ref:
+        description: 'Git ref or commit SHA to checkout (empty uses caller default)'
+        type: string
+        required: false
+        default: ''
+      project-path:
+        description: 'Path to Tauri project root relative to repository root'
+        type: string
+        required: false
+        default: '.'
+      node-version:
+        description: 'Node.js version'
+        type: string
+        required: false
+        default: '22'
+      package-manager:
+        description: 'Frontend package manager: auto, pnpm, npm, yarn, bun, none'
+        type: string
+        required: false
+        default: 'auto'
+      rust-toolchain:
+        description: 'Rust toolchain version (e.g. stable, 1.96.0)'
+        type: string
+        required: false
+        default: 'stable'
+      enable-cache:
+        description: 'Enable GitHub Actions Rust cache (can disable on persistent self-hosted runners)'
+        type: boolean
+        required: false
+        default: true
+      skip-linux-deps:
+        description: 'Skip apt-get install on Linux (useful when self-hosted runner already has WebKit/GTK installed)'
+        type: boolean
+        required: false
+        default: false
+      linux-extra-deps:
+        description: 'Extra apt packages to install on Linux (space-separated)'
+        type: string
+        required: false
+        default: ''
+      frontend-artifact-name:
+        description: 'Optional artifact name to download prebuilt frontend assets from the same workflow run'
+        type: string
+        required: false
+        default: ''
+      frontend-artifact-path:
+        description: 'Destination path when frontend-artifact-name is provided'
+        type: string
+        required: false
+        default: 'build'
+      before-build-command:
+        description: 'Optional bash command to run before `tauri build` ($TARGET and $PLATFORM_OS are available)'
+        type: string
+        required: false
+        default: ''
+      tauri-script:
+        description: 'Custom Tauri CLI script (e.g. "pnpm tauri" or "npm run tauri")'
+        type: string
+        required: false
+        default: ''
+      tauri-args:
+        description: 'Extra arguments passed to `tauri build`'
+        type: string
+        required: false
+        default: ''
+
+      upload-artifacts:
+        description: 'Upload built bundles as GitHub Actions workflow artifacts'
+        type: boolean
+        required: false
+        default: true
+      artifact-name-pattern:
+        description: 'Naming pattern for workflow artifacts (default: [platform]-[arch]-[bundle])'
+        type: string
+        required: false
+        default: ''
+      tag-name:
+        description: 'Git tag name to create/upload a GitHub Release (e.g. "v__VERSION__"). Empty skips Release.'
+        type: string
+        required: false
+        default: ''
+      release-name:
+        description: 'GitHub Release title (supports __VERSION__)'
+        type: string
+        required: false
+        default: ''
+      release-draft:
+        description: 'Create GitHub Release as draft'
+        type: boolean
+        required: false
+        default: true
+
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+
+jobs:
+  prepare:
+    name: Prepare Tauri Matrix
+    runs-on: ${{ fromJSON(startsWith(inputs.prepare-runner, '[') && inputs.prepare-runner || format('"{0}"', inputs.prepare-runner)) }}
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Generate build matrix
+        id: matrix
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          MACOS_TARGETS: ${{ inputs.macos-targets }}
+          WINDOWS_TARGETS: ${{ inputs.windows-targets }}
+          LINUX_TARGETS: ${{ inputs.linux-targets }}
+          MACOS_RUNNER: ${{ inputs.macos-runner }}
+          WINDOWS_RUNNER: ${{ inputs.windows-runner }}
+          LINUX_RUNNER: ${{ inputs.linux-runner }}
+          EXTRA_ARGS: ${{ inputs.tauri-args }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const split = (s) => (s || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+          const parseRunner = (raw, fallback) => {
+            const v = (raw || fallback).trim();
+            if (v.startsWith('[')) return JSON.parse(v);
+            const parts = split(v);
+            return parts.length > 1 ? parts : parts[0];
+          };
+
+          const aliases = { macos: 'macos', mac: 'macos', darwin: 'macos', windows: 'windows', win: 'windows', linux: 'linux' };
+          const selected = [...new Set(split(process.env.PLATFORMS).map((p) => {
+            const norm = aliases[p.toLowerCase()];
+            if (!norm) { console.error(`Unsupported platform: ${p}`); process.exit(1); }
+            return norm;
+          }))];
+
+          if (selected.length === 0) {
+            console.error('At least one platform must be specified (macos, windows, linux).');
+            process.exit(1);
+          }
+
+          const extraArgs = (process.env.EXTRA_ARGS || '').trim();
+          const buildArgs = (target) => [target ? `--target ${target}` : '', extraArgs].filter(Boolean).join(' ');
+
+          const configs = {
+            macos: { label: 'macOS', runner: parseRunner(process.env.MACOS_RUNNER, 'macos-latest'), targets: split(process.env.MACOS_TARGETS) },
+            windows: { label: 'Windows', runner: parseRunner(process.env.WINDOWS_RUNNER, 'windows-latest'), targets: split(process.env.WINDOWS_TARGETS) },
+            linux: { label: 'Linux', runner: parseRunner(process.env.LINUX_RUNNER, 'ubuntu-22.04'), targets: split(process.env.LINUX_TARGETS) },
+          };
+
+          const include = [];
+          for (const os of selected) {
+            const cfg = configs[os];
+            const targets = cfg.targets.length ? cfg.targets : [''];
+            for (const target of targets) {
+              const rustupTargets = target === 'universal-apple-darwin'
+                ? 'aarch64-apple-darwin,x86_64-apple-darwin'
+                : target;
+              include.push({
+                name: target ? `${cfg.label} (${target})` : cfg.label,
+                os,
+                runner: cfg.runner,
+                target,
+                rustup_targets: rustupTargets,
+                args: buildArgs(target),
+              });
+            }
+          }
+
+          const out = JSON.stringify({ include });
+          console.log('Matrix:', out);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${out}\n`);
+          EOF
+
+  build:
+    name: Tauri (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Detect package manager
+        id: pm
+        shell: bash
+        env:
+          INPUT_PM: ${{ inputs.package-manager }}
+          PROJECT_PATH: ${{ inputs.project-path }}
+        run: |
+          pm="$(echo "$INPUT_PM" | tr '[:upper:]' '[:lower:]' | xargs)"
+          dir="${PROJECT_PATH%/}"
+          [ -z "$dir" ] && dir="."
+          if [ "$pm" = "auto" ]; then
+            if [ -f "$dir/pnpm-lock.yaml" ] || [ -f "pnpm-lock.yaml" ]; then pm="pnpm"
+            elif [ -f "$dir/yarn.lock" ] || [ -f "yarn.lock" ]; then pm="yarn"
+            elif [ -f "$dir/bun.lock" ] || [ -f "$dir/bun.lockb" ] || [ -f "bun.lock" ] || [ -f "bun.lockb" ]; then pm="bun"
+            elif [ -f "$dir/package.json" ] || [ -f "package.json" ]; then pm="npm"
+            else pm="none"
+            fi
+          fi
+          echo "pm=$pm" >> "$GITHUB_OUTPUT"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          if [ -f "$dir/Cargo.toml" ]; then
+            echo "rust-workspace=$dir -> target" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust-workspace=$dir/src-tauri -> target" >> "$GITHUB_OUTPUT"
+          fi
+          pnpm_ver=""
+          if [ "$pm" = "pnpm" ]; then
+            if ! ([ -f "package.json" ] && grep -q '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' "package.json"); then
+              pnpm_ver="10"
+            fi
+          fi
+          echo "pnpm-ver=$pnpm_ver" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        if: steps.pm.outputs.pm == 'pnpm'
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.pm.outputs.pnpm-ver }}
+
+      - name: Setup Bun
+        if: steps.pm.outputs.pm == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        if: steps.pm.outputs.pm != 'none'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+          targets: ${{ matrix.rustup_targets }}
+
+      - name: Rust cache
+        if: inputs.enable-cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.pm.outputs.rust-workspace }}
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'linux' && !inputs.skip-linux-deps
+        shell: bash
+        env:
+          EXTRA_DEPS: ${{ inputs.linux-extra-deps }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            $EXTRA_DEPS
+
+      - name: Install frontend dependencies
+        if: steps.pm.outputs.pm != 'none'
+        shell: bash
+        working-directory: ${{ steps.pm.outputs.dir }}
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+        run: |
+          case "$PM" in
+            pnpm) [ -f pnpm-lock.yaml ] && pnpm install --frozen-lockfile || pnpm install ;;
+            yarn) [ -f yarn.lock ] && yarn install --frozen-lockfile || yarn install ;;
+            bun)  ( [ -f bun.lock ] || [ -f bun.lockb ] ) && bun install --frozen-lockfile || bun install ;;
+            npm)  [ -f package-lock.json ] && npm ci || npm install ;;
+          esac
+
+      - name: Download prebuilt frontend artifact
+        if: inputs.frontend-artifact-name != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.frontend-artifact-name }}
+          path: ${{ inputs.frontend-artifact-path }}
+
+      - name: Run before-build hook
+        if: inputs.before-build-command != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM_OS: ${{ matrix.os }}
+          BEFORE_BUILD_CMD: ${{ inputs.before-build-command }}
+        run: eval "$BEFORE_BUILD_CMD"
+
+      - name: Build Tauri application
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: ${{ steps.pm.outputs.dir }}
+          tauriScript: ${{ inputs.tauri-script }}
+          args: ${{ matrix.args }}
+          uploadWorkflowArtifacts: ${{ inputs.upload-artifacts }}
+          workflowArtifactNamePattern: ${{ inputs.artifact-name-pattern }}
+          tagName: ${{ inputs.tag-name }}
+          releaseName: ${{ inputs.release-name }}
+          releaseDraft: ${{ inputs.release-draft }}

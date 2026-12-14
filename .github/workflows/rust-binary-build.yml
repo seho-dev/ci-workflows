@@ -1,0 +1,328 @@
+name: Rust Binary Multi-Platform Build
+
+on:
+  workflow_call:
+    inputs:
+      binary-name:
+        description: 'Compiled binary name (without .exe suffix, e.g. "opencode-mom-cli")'
+        type: string
+        required: true
+      platforms:
+        description: 'Target platforms (comma-separated: macos, windows, linux)'
+        type: string
+        required: false
+        default: 'macos,windows,linux'
+      macos-targets:
+        description: 'macOS Rust targets (comma-separated)'
+        type: string
+        required: false
+        default: 'aarch64-apple-darwin,x86_64-apple-darwin'
+      windows-targets:
+        description: 'Windows Rust targets (comma-separated)'
+        type: string
+        required: false
+        default: 'x86_64-pc-windows-msvc'
+      linux-targets:
+        description: 'Linux Rust targets (comma-separated)'
+        type: string
+        required: false
+        default: 'x86_64-unknown-linux-gnu'
+
+      macos-runner:
+        description: 'Runner label or comma/JSON label list for macOS (e.g. "macos-latest" or "self-hosted,macOS,ARM64")'
+        type: string
+        required: false
+        default: 'macos-latest'
+      windows-runner:
+        description: 'Runner label or comma/JSON label list for Windows (e.g. "windows-latest" or "self-hosted,Windows,X64")'
+        type: string
+        required: false
+        default: 'windows-latest'
+      linux-runner:
+        description: 'Runner label or comma/JSON label list for Linux (e.g. "ubuntu-24.04" or "self-hosted,Linux,X64")'
+        type: string
+        required: false
+        default: 'ubuntu-24.04'
+      prepare-runner:
+        description: 'Runner for matrix-prepare job (single label or JSON array, e.g. "ubuntu-latest" or ["self-hosted","Linux"])'
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+
+      ref:
+        description: 'Git ref or commit SHA to checkout (empty uses caller default)'
+        type: string
+        required: false
+        default: ''
+      manifest-path:
+        description: 'Path to Cargo.toml (e.g. "crates/mom-cli/Cargo.toml")'
+        type: string
+        required: false
+        default: 'Cargo.toml'
+      package:
+        description: 'Optional Cargo package name (-p <package>)'
+        type: string
+        required: false
+        default: ''
+      rust-toolchain:
+        description: 'Rust toolchain version (e.g. stable, 1.96.0)'
+        type: string
+        required: false
+        default: 'stable'
+      cargo-args:
+        description: 'Extra arguments passed to `cargo build --release`'
+        type: string
+        required: false
+        default: '--locked'
+      enable-cache:
+        description: 'Enable GitHub Actions Rust cache (can disable on persistent self-hosted runners)'
+        type: boolean
+        required: false
+        default: true
+      frontend-artifact-name:
+        description: 'Optional artifact name to download prebuilt frontend/static assets before compiling'
+        type: string
+        required: false
+        default: ''
+      frontend-artifact-path:
+        description: 'Destination path when frontend-artifact-name is provided'
+        type: string
+        required: false
+        default: 'build'
+      before-build-command:
+        description: 'Optional bash command to run before `cargo build` ($TARGET and $PLATFORM_OS are available)'
+        type: string
+        required: false
+        default: ''
+
+      version:
+        description: 'Optional version string included in archive filename (<binary>_<version>_<target>)'
+        type: string
+        required: false
+        default: ''
+      artifact-prefix:
+        description: 'Prefix for uploaded workflow artifact names (<prefix>-<target>)'
+        type: string
+        required: false
+        default: 'binary'
+      upload-artifacts:
+        description: 'Upload packaged archives as GitHub Actions workflow artifacts'
+        type: boolean
+        required: false
+        default: true
+      tag-name:
+        description: 'Optional Git tag name to upload archives to a GitHub Release (requires contents: write)'
+        type: string
+        required: false
+        default: ''
+
+jobs:
+  prepare:
+    name: Prepare Binary Matrix
+    runs-on: ${{ fromJSON(startsWith(inputs.prepare-runner, '[') && inputs.prepare-runner || format('"{0}"', inputs.prepare-runner)) }}
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Generate build matrix
+        id: matrix
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          MACOS_TARGETS: ${{ inputs.macos-targets }}
+          WINDOWS_TARGETS: ${{ inputs.windows-targets }}
+          LINUX_TARGETS: ${{ inputs.linux-targets }}
+          MACOS_RUNNER: ${{ inputs.macos-runner }}
+          WINDOWS_RUNNER: ${{ inputs.windows-runner }}
+          LINUX_RUNNER: ${{ inputs.linux-runner }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const split = (s) => (s || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+          const parseRunner = (raw, fallback) => {
+            const v = (raw || fallback).trim();
+            if (v.startsWith('[')) return JSON.parse(v);
+            const parts = split(v);
+            return parts.length > 1 ? parts : parts[0];
+          };
+
+          const aliases = { macos: 'macos', mac: 'macos', darwin: 'macos', windows: 'windows', win: 'windows', linux: 'linux' };
+          const selected = [...new Set(split(process.env.PLATFORMS).map((p) => {
+            const norm = aliases[p.toLowerCase()];
+            if (!norm) { console.error(`Unsupported platform: ${p}`); process.exit(1); }
+            return norm;
+          }))];
+
+          if (selected.length === 0) {
+            console.error('At least one platform must be specified (macos, windows, linux).');
+            process.exit(1);
+          }
+
+          const configs = {
+            macos: { label: 'macOS', runner: parseRunner(process.env.MACOS_RUNNER, 'macos-latest'), targets: split(process.env.MACOS_TARGETS) },
+            windows: { label: 'Windows', runner: parseRunner(process.env.WINDOWS_RUNNER, 'windows-latest'), targets: split(process.env.WINDOWS_TARGETS) },
+            linux: { label: 'Linux', runner: parseRunner(process.env.LINUX_RUNNER, 'ubuntu-24.04'), targets: split(process.env.LINUX_TARGETS) },
+          };
+
+          const include = [];
+          for (const os of selected) {
+            const cfg = configs[os];
+            for (const target of cfg.targets) {
+              include.push({
+                name: `${cfg.label} (${target})`,
+                os,
+                runner: cfg.runner,
+                target,
+              });
+            }
+          }
+
+          if (include.length === 0) {
+            console.error('No targets resolved for the selected platforms.');
+            process.exit(1);
+          }
+
+          const out = JSON.stringify({ include });
+          console.log('Matrix:', out);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${out}\n`);
+          EOF
+
+  build:
+    name: Binary (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        if: inputs.enable-cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ inputs.manifest-path == 'Cargo.toml' && '. -> target' || '.' }}
+
+      - name: Download prebuilt frontend artifact
+        if: inputs.frontend-artifact-name != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.frontend-artifact-name }}
+          path: ${{ inputs.frontend-artifact-path }}
+
+      - name: Run before-build hook
+        if: inputs.before-build-command != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM_OS: ${{ matrix.os }}
+          BEFORE_BUILD_CMD: ${{ inputs.before-build-command }}
+        run: eval "$BEFORE_BUILD_CMD"
+
+      - name: Build Rust binary
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest-path }}
+          PACKAGE: ${{ inputs.package }}
+          TARGET: ${{ matrix.target }}
+          CARGO_ARGS: ${{ inputs.cargo-args }}
+        run: |
+          set -euo pipefail
+          cmd=(cargo build --manifest-path "$MANIFEST_PATH" --release --target "$TARGET")
+          if [ -n "$PACKAGE" ]; then
+            cmd+=(--package "$PACKAGE")
+          fi
+          # shellcheck disable=SC2206
+          extra=($CARGO_ARGS)
+          if [ ${#extra[@]} -gt 0 ]; then
+            cmd+=("${extra[@]}")
+          fi
+          echo "Running: ${cmd[*]}"
+          "${cmd[@]}"
+
+      - name: Package binary archive
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest-path }}
+          BINARY_NAME: ${{ inputs.binary-name }}
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          meta_json="$(cargo metadata --manifest-path "$MANIFEST_PATH" --format-version 1 --no-deps)"
+          if command -v jq >/dev/null 2>&1; then
+            target_dir="$(printf '%s' "$meta_json" | jq -r '.target_directory')"
+          elif command -v node >/dev/null 2>&1; then
+            target_dir="$(printf '%s' "$meta_json" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).target_directory)")"
+          else
+            target_dir="$(printf '%s' "$meta_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+          fi
+
+          archive_base="$BINARY_NAME"
+          if [ -n "$VERSION" ]; then
+            archive_base="${archive_base}_${VERSION}"
+          fi
+          archive_base="${archive_base}_${TARGET}"
+
+          rm -rf dist payload
+          mkdir -p dist payload
+
+          if [[ "$TARGET" == *windows* ]]; then
+            bin_file="${BINARY_NAME}.exe"
+            cp "${target_dir}/${TARGET}/release/${bin_file}" "payload/${bin_file}"
+            archive_name="${archive_base}.zip"
+            if command -v 7z >/dev/null 2>&1; then
+              (cd payload && 7z a "../dist/${archive_name}" "$bin_file")
+            else
+              powershell -NoProfile -Command "Compress-Archive -Path 'payload/${bin_file}' -DestinationPath 'dist/${archive_name}' -Force"
+            fi
+          else
+            bin_file="${BINARY_NAME}"
+            cp "${target_dir}/${TARGET}/release/${bin_file}" "payload/${bin_file}"
+            chmod +x "payload/${bin_file}"
+            archive_name="${archive_base}.tar.gz"
+            tar -czf "dist/${archive_name}" -C payload "$bin_file"
+          fi
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive_name" > "${archive_name}.sha256"
+            else
+              shasum -a 256 "$archive_name" > "${archive_name}.sha256"
+            fi
+          )
+          git rev-parse HEAD > "dist/${TARGET}.sha"
+          ls -la dist
+
+      - name: Upload workflow artifact
+        if: inputs.upload-artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload to GitHub Release
+        if: inputs.tag-name != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag-name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" --title "$TAG_NAME" --draft --generate-notes || true
+          fi
+          gh release upload "$TAG_NAME" dist/* --clobber
