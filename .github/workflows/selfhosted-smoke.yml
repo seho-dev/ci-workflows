@@ -45,7 +45,7 @@ jobs:
           EOF
           cat > src/main.rs <<'EOF'
           fn main() {
-              let v: Vec<u64> = (0..1_000_000).map(|i| i.wrapping_mul(2654435761)).collect();
+              let v: Vec<u64> = (0u64..1_000_000u64).map(|i| i.wrapping_mul(2654435761)).collect();
               let s: u64 = v.iter().fold(0u64, |a, b| a.wrapping_add(*b));
               println!("smoke_app checksum = {s}");
           }
