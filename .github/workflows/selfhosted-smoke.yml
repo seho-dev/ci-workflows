@@ -28,6 +28,10 @@ jobs:
           echo "== toolchain ==" && (rustc -V; cargo -V) 2>&1
           echo "== container? ==" && (cat /proc/1/cgroup | head -3; ls -la /.dockerenv 2>/dev/null || echo "no /.dockerenv")
 
+      - name: Clean stale workspace (self-hosted runners keep _work between runs)
+        shell: bash
+        run: rm -rf smoke_app smoke_app-linux-x64.tar.gz smoke_app-linux-x64.tar.gz.sha256
+
       - name: Real Rust build (not a toy echo)
         shell: bash
         run: |
