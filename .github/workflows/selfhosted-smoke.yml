@@ -46,7 +46,7 @@ jobs:
               println!("smoke_app checksum = {s}");
           }
           EOF
-          time cargo build --release --locked 2>&1 | tail -20
+          time cargo build --release 2>&1 | tail -20
           ./target/release/smoke_app
           file target/release/smoke_app
           tar -czf ../smoke_app-linux-x64.tar.gz target/release/smoke_app
